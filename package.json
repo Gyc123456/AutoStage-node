@@ -1,0 +1,20 @@
+{
+  "name": "autostage-node",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test:login": "node login-smoke.mjs",
+    "browser:install": "playwright install chromium"
+  },
+  "dependencies": {
+    "@playwright/test": "1.64.1",
+    "adm-zip": "^0.5.16",
+    "fast-xml-parser": "^5.7.0",
+    "undici": "6.29.0",
+    "zod": "3.25.76"
+  }
+}

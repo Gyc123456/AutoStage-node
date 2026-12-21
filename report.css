@@ -1,0 +1,49 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #f3f6fb;
+  color: #172743;
+  font: 15px/1.65 Inter, "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+main { max-width: 1140px; margin: 0 auto; padding: clamp(12px, 3vw, 32px); }
+.report-heading, .report-case, .timeline, .group-empty {
+  padding: clamp(14px, 2vw, 24px);
+  margin-bottom: 14px;
+  border: 1px solid #dce5f0;
+  border-radius: 10px;
+  background: white;
+}
+.report-heading { border-top: 3px solid #2853c6; }
+h1, h2, h3, h4 { margin: 0; line-height: 1.4; }
+h1 { font-size: clamp(22px, 3vw, 30px); }
+h2 { font-size: 18px; }
+h3 { font-size: 16px; }
+.report-group { scroll-margin: 12px; }
+.report-group > h2 { margin: 24px 0 10px; }
+.report-heading nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 8px; }
+.report-heading nav a { padding: 4px 10px; border-radius: 5px; background: #eef3fc; text-decoration: none; }
+.report-heading nav a:hover { text-decoration: underline; }
+.timeline > summary { font-weight: 600; }
+.timeline[open] > summary { margin-bottom: 12px; }
+.group-empty { color: #596b85; }
+.case-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px; }
+p, ul, ol, details { margin: 8px 0; }
+p, pre { white-space: pre-wrap; }
+ul, ol { padding-left: 1.5em; }
+pre { overflow: auto; padding: 12px; border-radius: 6px; background: #f3f6fb; }
+summary { cursor: pointer; }
+a { color: #2853a6; }
+.muted { color: #596b85; }
+.tag { padding: 2px 8px; border-radius: 5px; background: #eaf0f7; color: #475b77; font-size: 13px; }
+.tag.passed { background: #e9f7ef; color: #19623e; }
+.tag.failed { background: #fff0ee; color: #942b37; }
+.tag.pending { background: #fff4dc; color: #805600; }
+.step-preview { display: block; width: fit-content; margin-top: 10px; cursor: zoom-in; }
+.step-preview img { display: block; max-width: 100%; max-height: 360px; border: 1px solid #dce5f0; border-radius: 6px; }
+@media print {
+  body { background: white; }
+  main { max-width: none; padding: 0; }
+  h2, h3, .case-heading { break-after: avoid; }
+  figure { break-inside: avoid; }
+}

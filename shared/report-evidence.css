@@ -1,0 +1,88 @@
+.evidence-gallery {
+  container: evidence / inline-size;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-block: 12px 4px;
+}
+
+.evidence-gallery > figure {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+
+/* The tallest caption sets the space above both screenshots in its row. */
+.evidence-gallery figcaption {
+  flex: 1 0 auto;
+  color: #495e7b;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.evidence-frame {
+  position: relative;
+  display: block;
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #cdd9e8;
+  border-radius: 8px;
+  background: #f4f7fb;
+}
+
+.evidence-frame > img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: center top;
+}
+
+button.evidence-frame, a.evidence-frame {
+  cursor: zoom-in;
+}
+
+.evidence-frame:is(button, a):hover {
+  border-color: #6583bd;
+}
+
+.evidence-frame:focus-visible {
+  outline: 2px solid #2853c6;
+  outline-offset: 2px;
+}
+
+.evidence-missing {
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  border-style: dashed;
+  color: #596b85;
+  font-size: 13px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+@container evidence (max-width: 600px) {
+  .evidence-gallery > figure { grid-column: 1 / -1; }
+}
+
+.rule-checklist { margin-block: 12px; overflow-wrap: anywhere; }
+.exploration-level { font-weight: 650; color: #254fae; margin: 0 0 5px; }
+.rule-evidence { background: #f1f5fd; border-radius: 6px; margin-block: 8px; padding: 10px 12px; color: #254375; }
+.rule-evidence ul { padding-inline-start: 20px; margin: 4px 0 0; }
+.rule-checklist details { margin-block: 4px; padding: 7px 10px; border: 1px solid #dce5f0; border-radius: 6px; }
+.rule-checklist summary { cursor: pointer; }
+.rule-checklist summary span { display: inline-block; margin-left: 12px; color: #495e7b; }
+.rule-checklist dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; }
+.rule-checklist dt { color: #495e7b; }
+.rule-checklist dd { margin: 0; white-space: pre-wrap; }
