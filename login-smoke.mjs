@@ -1,5 +1,6 @@
 // This synthetic site grants test-only state with a button. No account or captcha is used.
 import { chromium } from '@playwright/test';
+import { browserOptions } from './browser-options.mjs';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
@@ -31,7 +32,7 @@ function requireSession(req, body) {
 
 async function fixtureLogin(origin, headed = false) {
   let browser;
-  const { key } = await openLogin(origin + '/demo', async () => (browser = await chromium.launch({ headless: !headed })));
+  const { key } = await openLogin(origin + '/demo', async () => (browser = await chromium.launch(browserOptions(!headed))));
   try {
     const page = browser.contexts()[0].pages()[0];
     await page.getByRole('button').waitFor();
@@ -79,7 +80,7 @@ async function exerciseTests(origin, ai, key) {
     steps: [{ action: 'goto', path: '/demo?workspace=1#/work' }, { action: 'text', selector: '#go', expected: '计算' }] }] };
   const job = await startRun(plan, url, {}, undefined, { login });
   assert.equal((await wait(job.id)).counts.passed, 1);
-  const input = conversationInput({ ai, url, messages: [{ role: 'user', content: '检查登录后页面' }] });
+  const input = conversationInput({ ai, url, mode: 'target', messages: [{ role: 'user', content: '检查登录后页面' }] });
   const result = await testConversation(input, ai, undefined, login);
   const report = await wait(result.run.id);
   assert.equal(report.exploration.steps[0].snapshot.title, '试算');

@@ -34,6 +34,7 @@ const instruction = [
   "当前值是页面观察值，只有需求或用例明确给出的期望才可用于业务断言。本机文件准备、重启和引擎内部测试缺少执行入口时继续标记 blocked。",
   '每一步必须显式包含 action 字段，例如 {"action":"click","selector":"button[id=save]"} 或 {"action":"request","method":"GET","path":"/api/local-input","status":200}。HTTP 方法放在 method，不能作为 action。',
   "steps 支持下列动作。每个步骤只包含所述字段：",
+  "输入中每个非空预期都有用例内编号 expectation。对应的断言步骤必须保留同名整数编号，多条断言可对应同一预期。不同预期分别核对。操作、仅观察步骤不要填编号。",
   "每个步骤另可提供 description，用中文写清操作对象、日期、字段与动作，禁止仅写 text、value 或选择器。表格内输入框使用 value 校验；读取整张表的 text 不包含输入框当前值，不能代替逐字段取值。",
   "goto(path), click(selector), fill(selector,value), select(selector,value), blur(selector), visible(selector),",
   "text(selector,expected), value(selector,expected), observe(selector,property: text 或 value),",
@@ -49,18 +50,20 @@ export const demoPlan = {
       module: "AFS 结算示例",
       category: "页面配置",
       title: "tc-p0 · 填写面积并核对计算金额",
+      expectedResults: ["显示金额 24.00"],
       source: "平台内置演示资料",
       steps: [
         { action: "goto", path: "/demo" },
         { action: "fill", selector: "#area", value: "12" },
         { action: "click", selector: "#calculate" },
-        { action: "text", selector: "#amount", expected: "24.00" },
+        { action: "text", selector: "#amount", expected: "24.00", expectation: 1 },
       ],
     },
     {
       module: "AFS 结算示例",
       category: "试算接口",
       title: "tc-p1 · 零面积返回范围错误",
+      expectedResults: ["HTTP 422，错误码 AREA_RANGE"],
       source: "平台内置演示资料",
       steps: [
         {
@@ -68,6 +71,7 @@ export const demoPlan = {
           method: "GET",
           path: "/demo/calculate?area=0",
           status: 422,
+          expectation: 1,
           check: { field: "code", equals: "AREA_RANGE" },
         },
       ],
@@ -225,7 +229,10 @@ export async function generatePlan(
   const draft = reviewed?.success
     ? reviewed.data
     : await generateDraft(sources, config, false, (message, progress) => onProgress(message, { ...progress, percent: (progress?.percent ?? 0) * .4 }), pageContext);
-  const inputs = flattenDraft(draft);
+  const inputs = flattenDraft(draft).map(item => {
+    let number = 0;
+    return { ...item, steps: item.steps.map(step => step.expected.trim() ? { ...step, expectation: ++number } : step) };
+  });
   let completed = 0;
   let reused = 0;
   let retries = 0;
@@ -350,6 +357,7 @@ export async function requestAI(
     { role: "user", content: JSON.stringify({ sources, manual, pageContext }) },
   ];
   const modelName = model.trim();
+  let maxTokens = options.maxTokens;
   let jsonMode =
     /^(?:xiaomi\/)?mimo-v2\.6-(?:flash|pro(?:-ultraspeed)?)$/i.test(modelName) &&
     !jsonModeUnsupported.has(config);
@@ -363,11 +371,12 @@ export async function requestAI(
       body: JSON.stringify({
         model: modelName,
         messages,
-        ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+        ...(maxTokens ? { max_tokens: maxTokens } : {}),
         ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
       }),
     });
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (options.meter) maxTokens = options.meter.allowance(messages, options.maxTokens);
     let response;
     let responseText;
     console.log("[AutoStage AI] 开始请求，超时上限 " + timeoutMs / 1000 + " 秒");
@@ -420,6 +429,7 @@ export async function requestAI(
       "[AutoStage AI] 响应读取完成，耗时 " + ((Date.now() - startedAt) / 1000).toFixed(1) + " 秒",
     );
     console.log("[AutoStage AI] 响应字符数 " + responseText.length);
+    options.meter?.record(messages, responseText);
     try {
       const result = decodeAIResponse(responseText, schema, caseLimit);
       validate(result);

@@ -3,11 +3,20 @@ import { checkedThisRun, comparisonTypes } from './exploration-levels.mjs';
 export const statusLabels = {
   passed: '通过',
   failed: '失败',
-  pending: '待补充期望结果',
+  pending: '待人工核对',
   blocked: '未执行或中断'
 };
 
 export const findingLabels = { passed: '通过用例', suspected: '疑似问题', observation: '观察记录' };
+
+export function findingReviewInfo(runId, item, findingIndex) {
+  return { runId, findingIndex, revision: item.reviewHistory?.length ?? 0, manualReview: item.manualReview };
+}
+
+export function reviewText(review) {
+  const decision = review.status === 'passed' ? '人工通过' : '已撤销通过';
+  return [decision, 'AI 原判为疑似问题', review.reason].filter(Boolean).join(' · ');
+}
 
 const ruleStatuses = { pending: '待核对', blocked: '待补测', observation: '仅有观察', passed: '核对通过', suspected: '疑似问题' };
 const basisTypes = { requirement: '需求', formula: '公式', baseline: '基准' };
@@ -18,11 +27,12 @@ export function ruleBasisText(basis) {
 
 export function ruleStatusText(rule, runId) {
   const historical = rule.evidence && rule.evidence.runId !== runId;
-  return (historical ? '历史 · ' : '') + ruleStatuses[rule.status];
+  return (historical ? '历史 · ' : '') + (rule.manualReview ? '人工通过' : ruleStatuses[rule.status]);
 }
 
-export function ruleDetails(rule, runId) {
+export function ruleDetails(rule, runId, explanations) {
   const evidence = rule.evidence;
+  const explanation = evidence?.runId === runId && explanations?.[rule.recordedAt];
   const sourceReport = evidence && evidence.runId !== runId ? evidence.runId : undefined;
   const source = sourceReport ? '历史记录 ' + sourceReport : '本轮';
   return [
@@ -31,7 +41,10 @@ export function ruleDetails(rule, runId) {
     { label: '验证假设', value: rule.comparison?.hypothesis },
     { label: '期望', value: rule.expected || '待补充' },
     { label: '独立依据', value: ruleBasisText(rule.basis) || '待补充' },
-    { label: '实际观察', value: rule.actual },
+    { label: '实际观察', value: explanation?.detail || rule.actual },
+    { label: '人工判定', value: rule.manualReview && reviewText(rule.manualReview) },
+    { label: '验证范围', value: explanation?.scope },
+    { label: '统计说明', value: explanation?.correction },
     { label: '证据', value: evidence && source + ' · 第 ' + evidence.steps.join('、') + ' 步', sourceReport },
     { label: '待补测原因', value: rule.blockedReason }
   ].filter(field => field.value);

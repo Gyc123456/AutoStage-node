@@ -1,6 +1,8 @@
 import { chromium } from '@playwright/test';
+import { browserOptions } from './browser-options.mjs';
 import { z } from 'zod';
 import { targetSchema } from './plan.mjs';
+import { observeNetwork } from './diagnostics.mjs';
 import { restoreLogin, assertBusinessPage } from './login-runtime.mjs';
 
 export const pageContextSchema = z.object({
@@ -36,12 +38,13 @@ export async function capturePage(address, login) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw new Error('请输入有效的 HTTP 或 HTTPS 测试网址。');
   }
-  let browser;
+  let browser, network;
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch(browserOptions(true));
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
     await restoreLogin(context, login);
     const page = await context.newPage();
+    network = observeNetwork(page);
     page.setDefaultTimeout(10000);
     const response = await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 30000 });
     if (response && response.status() >= 400) throw new Error('页面返回 HTTP ' + response.status());
@@ -156,11 +159,12 @@ export async function capturePage(address, login) {
     const pageContext = pageContextSchema.parse({ ...details, dom: login ? '' : html.slice(0, 24000), url: page.url(), capturedAt: new Date().toISOString(), truncated: details.truncated || html.length > 24000 || !stability || !networkSettled });
     const screenshot = await page.screenshot({ type: 'png', animations: 'disabled',
       mask: [page.locator('input[type=password]')] });
-    return { html, pageContext, screenshot: 'data:image/png;base64,' + screenshot.toString('base64') };
+    return { html, pageContext, diagnostics: network.data, screenshot: 'data:image/png;base64,' + screenshot.toString('base64') };
   } catch (error) {
     if (error.message.includes('Executable doesn\'t exist')) throw new Error('缺少 Playwright Chromium，请在项目目录运行 npm run browser:install。');
-    throw new Error('页面采集失败。' + error.message);
+    throw Object.assign(new Error('页面采集失败。' + error.message), { diagnostics: network?.data });
   } finally {
+    network?.close();
     await browser?.close();
   }
 }

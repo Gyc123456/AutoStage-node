@@ -1,6 +1,6 @@
 export const explorationLevels = {
-  standard: { label: '探索测试', maxDecisions: 40, description: '核对主要流程和业务规则' },
-  deep: { label: '深度探索', maxDecisions: 80, description: '对照边界与联动，验证假设并复测疑点' }
+  standard: { label: '探索测试', description: '核对主要流程和业务规则' },
+  deep: { label: '深度探索', description: '对照边界与联动，验证假设并复测疑点' }
 };
 
 // Retired types remain readable in saved reports but cannot start new runs.
@@ -66,9 +66,16 @@ export function levelSummary(run) {
   const ex = run.exploration;
   const label = explorationLabel(ex.level);
   if (!label) return '';
-  const used = Math.max(0, ex.steps.length - 1);
-  const limit = ex.maxDecisions ?? explorationLevels[ex.level]?.maxDecisions;
-  return `已选 ${label} · 已用 ${used}${limit ? ' / ' + limit : ''} 次决策`;
+  const used = Math.max(0, ex.steps.filter(step => !step.manual).length - 1);
+  const limit = ex.maxDecisions; // Only historical reports have a decision ceiling.
+  const usage = tokenSummary(ex.usage);
+  return `${label} · 已用 ${used}${limit ? ' / ' + limit : ''} 次决策` + (usage ? ' · ' + usage : '') + (ex.durationMinutes ? ' · 限时 ' + ex.durationMinutes + ' 分钟' : '');
+}
+
+export function tokenSummary(usage) {
+  if (!usage?.calls) return '';
+  return (usage.estimated ? '约 ' : '') + usage.total.toLocaleString('zh-CN')
+    + (usage.limit ? ' / ' + usage.limit.toLocaleString('zh-CN') : '') + ' Token';
 }
 
 export function explorationEvidenceLines(run) {
@@ -76,7 +83,7 @@ export function explorationEvidenceLines(run) {
   if (!ex.level) return [];
   const { comparisons, pendingComparisons, retests, pendingRetests, evidenceLevel } = explorationProgress(run);
   const skipped = ex.steps.filter(step => step.skipped).map(step => step.id);
-  const grade = explorationLabel(ex.evidenceLevel ?? evidenceLevel) ?? '暂未评级，缺少有明确依据的核对结果';
+  const grade = explorationLabel(ex.evidenceLevel === undefined ? evidenceLevel : ex.evidenceLevel) ?? '暂未评级，缺少有明确依据的核对结果';
   const lines = [`本轮证据等级 · ${grade}。完成 ${comparisons.length} 组对照，复测 ${retests.length} 次。`];
   if (ex.level === 'deep' && evidenceLevel !== 'deep') {
     if (!comparisons.length) lines.push('尚缺少两种不同条件下的本轮操作和对照证据。');
@@ -88,7 +95,7 @@ export function explorationEvidenceLines(run) {
   }
   for (const item of retests) {
     const source = item.retestOf.runId === run.id ? '本轮' : '历史记录 ' + item.retestOf.runId + ' · ';
-    const result = item.kind === 'suspected' ? '仍有差异' : '本次未再出现';
+    const result = item.manualReview ? '人工通过（AI 原判仍有差异）' : item.kind === 'suspected' ? '仍有差异' : '本次未再出现';
     lines.push(`${item.ruleId} 复测${result} · ${source}第 ${item.retestOf.steps.join('、')} 步 → 本轮第 ${item.evidence.join('、')} 步`);
   }
   if (pendingComparisons.length) lines.push('缺少成对证据的规则 · ' + pendingComparisons.join('、'));

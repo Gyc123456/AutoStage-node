@@ -41,7 +41,7 @@ function validateComparisons(rules) {
 export function applyChecklistDecision(checklist, decision, runId, steps, level = 'standard') {
   const rules = new Map(checklist.map(rule => [rule.id, rule]));
   for (const update of decision.ruleUpdates ?? []) {
-    const { status, actual, evidence, recordedAt, ...definition } = rules.get(update.id) ?? {};
+    const { status, actual, evidence, recordedAt, module, manualReview, automaticStatus, ...definition } = rules.get(update.id) ?? {};
     const next = { ...definition, ...update };
     if (!next.blockedReason) delete next.blockedReason;
     if (!next.comparison) delete next.comparison;
@@ -79,6 +79,8 @@ export function applyChecklistDecision(checklist, decision, runId, steps, level 
       expected: rule.expected || '', basis: ruleBasisText(rule.basis) || finding.basis || '' });
     const updated = { ...rule, recordedAt: steps.at(-1)?.id, status: finding.kind,
       actual: finding.actual, evidence: { runId, steps: finding.evidence } };
+    delete updated.manualReview;
+    delete updated.automaticStatus;
     if (finding.kind !== 'observation') delete updated.blockedReason;
     rules.set(rule.id, updated);
   }

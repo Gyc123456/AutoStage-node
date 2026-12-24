@@ -104,11 +104,8 @@ for (const scenario of [
     assert.equal(steps[6].screenshot, undefined);
     assert.equal(run.exploration.archiveReady, true);
 
-    // A terminal record can be visible just before the runner releases its lock.
-    const next = await waitForResult(async () => {
-      try { return await startExplorationRecord({}, async () => {}); }
-      catch (error) { if (/当前有测试运行中/.test(error.message)) return false; throw error; }
-    }, '结束后仍无法启动下一次任务');
+    // A terminal record must permit starting the next round immediately.
+    const next = await startExplorationRecord({}, async () => {});
     assert.equal((await waitForEnd(next.id)).state, 'complete');
   });
 }

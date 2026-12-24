@@ -39,6 +39,7 @@ const step = z.discriminatedUnion('action', [
   z.object({ action: z.literal('count'), selector, expected: z.number().int().min(0).max(10000) }).strict(),
   z.object({ action: z.literal('texts'), selector, expected: z.array(z.string().max(1000)).min(1).max(650) }).strict()
 ].map(schema => schema.extend({ description: z.string().trim().min(1).max(500).optional(),
+  expectation: z.number().int().min(1).max(30).optional(),
   ...(schema.shape.selector ? { selector: selector.optional(), target: targetSchema.optional() } : {})
 }))).superRefine((value, ctx) => {
   if (!['goto', 'request'].includes(value.action) && !value.selector && !value.target) {

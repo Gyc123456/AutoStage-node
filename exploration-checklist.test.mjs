@@ -10,7 +10,7 @@ import AdmZip from 'adm-zip';
 import { applyChecklistDecision } from './exploration-checklist.mjs';
 import { checklistSummary, controlActivity, repeatedUnchangedControlSteps } from './shared/report-data.mjs';
 import { explorationEvidenceLines, explorationLevels, explorationProgress, levelSummary } from './shared/exploration-levels.mjs';
-import { blockedActionReason, followUpBeforeFinish } from './exploration-strategy.mjs';
+import { blockedActionReason, evidenceAdvice } from './exploration-strategy.mjs';
 
 const storage = await mkdtemp(join(tmpdir(), 'autostage-checklist-'));
 const previousStorage = process.env.AUTOSTAGE_STORAGE;
@@ -34,15 +34,15 @@ const record = { tool: 'record', ruleId: 'R1', reason: '核对试算金额', fin
   kind: 'passed', title: '金额核对', actual: '24.00', reproduction: ['输入面积 12'], evidence: [2]
 } };
 
-test('只提供探索测试和深度探索，旧报告保留历史选择、决策上限和证据评级', () => {
+test('两种探索级别不设决策上限，旧报告保留历史选择、决策上限和证据评级', () => {
   assert.deepEqual(Object.values(explorationLevels).map(item => [item.label, item.maxDecisions]), [
-    ['探索测试', 40], ['深度探索', 80]
+    ['探索测试', undefined], ['深度探索', undefined]
   ]);
   const legacy = { id: 'old', exploration: { level: 'enhanced', maxDecisions: 60, evidenceLevel: 'enhanced',
     steps: [{ id: 1 }, { id: 2 }], checklist: [], findings: [] } };
   assert.match(levelSummary(legacy), /历史增强档.*1 \/ 60/);
   assert.match(explorationEvidenceLines(legacy)[0], /证据等级 · 历史增强档/);
-  assert.equal(followUpBeforeFinish(legacy, {}, 5), '');
+  assert.equal(evidenceAdvice(legacy), '');
 });
 
 test('验证规则只凭本轮观察及独立依据结案，无效决策不部分更新，条件变更后重新核对', () => {
@@ -99,9 +99,7 @@ test('对照必须关联真实基准，有两次本轮观察及中间操作，�
   assert.equal(explorationProgress({ ...run, id: 'next' }).evidenceLevel, null);
   assert.equal(explorationProgress(run).evidenceLevel, 'standard');
   assert.match(explorationEvidenceLines(run)[0], /证据等级 · 探索测试.*完成 1 组对照/);
-  assert.match(followUpBeforeFinish(run, {}, 5), /复测 R2/);
-  assert.equal(followUpBeforeFinish(run, { questions: ['具体口径？'] }, 5), '');
-  assert.equal(followUpBeforeFinish(run, {}, 2), '');
+  assert.match(evidenceAdvice(run), /复测 R2/);
   steps.push({ id: 6, tool: 'observe', snapshot: {} });
   suspect.finding.evidence = [6];
   assert.throws(() => apply(run.exploration.checklist, suspect), /重新操作/);
@@ -126,18 +124,18 @@ test('两类对照可达到深度探索，重复同类或尚未复测疑点时�
   }));
   const run = { id: 'now', exploration: { level: 'deep', steps, checklist, findings: [] } };
   assert.equal(explorationProgress(run).evidenceLevel, 'standard');
-  assert.match(followUpBeforeFinish(run, {}, 5), /另一类对照/);
-  assert.equal(followUpBeforeFinish({ ...run, exploration: { ...run.exploration, level: 'standard' } }, {}, 5), '');
+  assert.match(evidenceAdvice(run), /另一类对照/);
+  assert.equal(evidenceAdvice({ ...run, exploration: { ...run.exploration, level: 'standard' } }), '');
   checklist[2].comparison.type = 'linkage';
   assert.equal(explorationProgress(run).evidenceLevel, 'deep');
-  assert.equal(followUpBeforeFinish(run, {}, 5), '');
+  assert.equal(evidenceAdvice(run), '');
   const copy = structuredClone(run);
   copy.exploration.steps[1].ruleId = 'R1';
   copy.exploration.checklist[2].evidence.steps = [2];
   assert.equal(explorationProgress(copy).evidenceLevel, 'standard', '同一对观察加上两种标签不能提升等级');
   checklist[2].status = 'suspected';
   assert.equal(explorationProgress(run).evidenceLevel, 'standard');
-  assert.match(followUpBeforeFinish(run, {}, 5), /复测 R3/);
+  assert.match(evidenceAdvice(run), /复测 R3/);
 });
 
 test('对话入口在真实浏览器中补测，清单跨过十步历史窗口，旧报告与本轮证据分别归属原运行', async t => {
@@ -151,6 +149,10 @@ test('对话入口在真实浏览器中补测，清单跨过十步历史窗口�
     let body = '';
     for await (const chunk of req) body += chunk;
     const payload = JSON.parse(JSON.parse(body).messages[1].content);
+    if (!payload.pageContext) {
+      const { current } = JSON.parse(payload.manual);
+      return res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ intent: 'standard', request: current }) } }] }));
+    }
     contexts.push({ ...JSON.parse(payload.manual), page: payload.pageContext.text });
     const next = decisions.shift();
     if (!next) { res.writeHead(400); return res.end(); }
@@ -185,12 +187,12 @@ test('对话入口在真实浏览器中补测，清单跨过十步历史窗口�
   for (let offset = 0; offset < 10; offset++) decisions.push({ tool: 'read_file', file: 1, offset, reason: '查阅规则资料' });
   decisions.push({ tool: 'finish', reason: '完成首轮', summary: '已核对面积 12' });
   const first = await runRound(legacyId);
-  assert.match(levelSummary(first), /已选 探索测试.*13 \/ 40/);
+  assert.match(levelSummary(first), /^探索测试 · 已用 13 次决策/);
   assert.equal(contexts[0].progress, undefined);
   assert.equal(contexts[0].blockedActions, undefined);
   assert.deepEqual(contexts[0].checklist, []);
   assert.equal(contexts[0].previous.summary, '旧报告');
-  assert.equal(contexts[0].remainingTurns, 40);
+  assert.equal(contexts[0].remainingTurns, undefined);
   assert.match(contexts[1].page, /24\.00/);
   assert.ok(contexts.at(-1).history.every(step => step.id > 3));
   assert.deepEqual(contexts.at(-1).checklist, first.exploration.checklist);
@@ -203,7 +205,7 @@ test('对话入口在真实浏览器中补测，清单跨过十步历史窗口�
     { tool: 'record', reason: '核对零值提示', ruleId: 'R2', finding: { title: '零值仍显示金额', kind: 'suspected',
       actual: '0.00', reproduction: ['输入面积 0'], evidence: [2] } }, { tool: 'finish', reason: '完成补测', summary: '零面积需复核' });
   const next = await runRound(first.id);
-  assert.equal(contexts[0].remainingTurns, 40);
+  assert.equal(contexts[0].remainingTurns, undefined);
   assert.deepEqual(contexts[0].checklist, first.exploration.checklist);
   assert.match(contexts[1].page, /0\.00/);
   assert.deepEqual(next.exploration.checklist.map(rule => rule.evidence),
@@ -223,17 +225,16 @@ test('对话入口在真实浏览器中补测，清单跨过十步历史窗口�
   const normal = { ...amount, id: 'R3', comparison: { type: 'boundary', baseId: 'R2', hypothesis: '正常面积应该显示金额' } };
   const fillZero = { tool: 'fill', target: 'c1', value: '0', reason: '复测零值', ruleId: 'R2' };
   decisions.push(fillZero, { ...record, ruleId: 'R2', finding: { ...record.finding, title: '零值提示仍缺失', actual: '0.00', kind: 'suspected' } },
-    { tool: 'finish', reason: '尝试结束', summary: '已复测零值' },
     { tool: 'fill', target: 'c1', value: '12', reason: '改用正常值', ruleId: 'R3', ruleUpdates: [normal] },
-    { ...record, ruleId: 'R3', finding: { ...record.finding, evidence: [5] } },
+    { ...record, ruleId: 'R3', finding: { ...record.finding, evidence: [4] } },
     { tool: 'finish', reason: '结束', summary: '正常输入与零值已对照' });
   const deep = await runRound(next.id, 'deep');
-  assert.equal(contexts[0].remainingTurns, 80);
+  assert.equal(contexts[0].remainingTurns, undefined);
   assert.deepEqual(contexts[0].progress.pendingRetests, ['R2']);
-  assert.ok(contexts[3].history.at(-1).followUp);
-  assert.deepEqual(contexts.at(-1).progress.comparisons, [{ baseId: 'R2', ruleId: 'R3', baseStep: 2, testStep: 5 }]);
+  assert.equal(contexts[3].history.at(-1).tool, 'fill');
+  assert.deepEqual(contexts.at(-1).progress.comparisons, [{ baseId: 'R2', ruleId: 'R3', baseStep: 2, testStep: 4 }]);
   const deepReport = new AdmZip(await readFile(runPath(deep.id, 'report.zip'))).readAsText('测试报告.html');
-  assert.match(deepReport, /已选 深度探索.*6 \/ 80/);
+  assert.match(deepReport, /深度探索 · 已用 5 次决策/);
   assert.match(deepReport, /本轮证据等级 · 深度探索/);
   assert.doesNotMatch(deepReport, /L[123] |增强探索|普通探索/);
   assert.match(deepReport, /完成 1 组对照，复测 1 次/);
@@ -245,7 +246,7 @@ test('对话入口在真实浏览器中补测，清单跨过十步历史窗口�
   const click = { tool: 'click', reason: '检查输入框响应', target: 'c1' };
   decisions.push(click, click, click, { tool: 'finish', reason: '结束', summary: '输入框无变化', uncovered: ['缺少可验证的对照'] });
   const retry = await runRound(deep.id, 'deep');
-  assert.equal(contexts[0].remainingTurns, 80);
+  assert.equal(contexts[0].remainingTurns, undefined);
   assert.equal(retry.exploration.steps[3].skipped, true);
   assert.equal(retry.exploration.steps[3].snapshot, undefined);
   assert.equal(explorationProgress(retry).evidenceLevel, null);

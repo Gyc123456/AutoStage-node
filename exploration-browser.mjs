@@ -1,3 +1,6 @@
+import { pageModule } from './exploration-modules.mjs';
+import { timeRowCounts } from './finding-explanation.mjs';
+
 const optionSelector = [
   '[role=option]:not(option)', '.el-select-dropdown__item', '.ant-select-item-option',
   '[role=listbox] > li:not([role])', '.el-autocomplete-suggestion__list > li'
@@ -63,7 +66,19 @@ export async function observePage(page, baseURL) {
     state.sort((a, b) => Number(priority(b)) - Number(priority(a)));
   }
   const text = await page.locator('body').innerText({ timeout: 5000 });
-  return { url: page.url(), title: await page.title(), text: text.slice(0, 14000), controls: state.slice(0, 220),
+  const title = await page.title();
+  const active = await page.evaluate?.(() => {
+    const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    const labels = selector => [...document.querySelectorAll(selector)].filter(visible)
+      .map(el => el.innerText?.trim().replace(/\s+/g, ' ')).filter(name => name && name.length <= 48 && !/^[/>›]+$/.test(name));
+    const crumbs = labels('.ant-breadcrumb-link,.el-breadcrumb__inner,[aria-label="breadcrumb" i] li,[aria-label="面包屑"] li');
+    if (crumbs.length) return crumbs.slice(-2).join(' / ');
+    const menu = labels('nav [aria-current="page"],[role="menuitem"][aria-current="page"],.ant-menu-item-selected,.el-menu-item.is-active,nav .router-link-active,aside .router-link-exact-active');
+    if (menu.length) return menu.at(-1);
+    return labels('main h1,[role="main"] h1').at(0);
+  }).catch(() => undefined);
+  return { url: page.url(), title, module: active || pageModule({ title, url: page.url() }), timeRows: timeRowCounts(text),
+    text: text.slice(0, 14000), controls: state.slice(0, 220),
     truncated: text.length > 14000 || state.length > 220, frames: page.frames().length - 1 };
 }
 

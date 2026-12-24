@@ -8,9 +8,14 @@ import AdmZip from 'adm-zip';
 import { mapResults, reportSpecs } from './report-results.mjs';
 import { addReportPage } from '../report-html.mjs';
 import { labelLegacyObservations } from './legacy-observations.mjs';
-import { applyReviews, appendReview, readReviews } from './manual-review.mjs';
+import { applyReviews, appendReview, readReviews, reviewFinding } from './manual-review.mjs';
 import { atomicWrite } from '../atomic-write.mjs';
 import { withLoginEnvironment } from '../browser-login.mjs';
+import { browserOptions } from '../browser-options.mjs';
+import { emptyDiagnostics, mergeDiagnostics } from '../diagnostics.mjs';
+import { watchRun, withWorkerWatch, pauseLimit } from '../live.mjs';
+import { auditPlan } from '../audit.mjs';
+import { annotateExploration } from '../exploration-modules.mjs';
 
 const cli = createRequire(import.meta.url).resolve('@playwright/test/cli');
 const evidence = await readFile(new URL('./evidence.ts', import.meta.url), 'utf8');
@@ -71,7 +76,10 @@ async function save(run) {
 
 export async function getRun(id) {
   let value = JSON.parse(await readFile(runPath(id, 'run.json'), 'utf8'));
-  if (!isRunActive(id) && value.state === 'running') {
+  // A follow-up can start as soon as a client sees a terminal state. Only
+  // publish it once the final write has returned and the runner is available.
+  if (isRunActive(id)) value.state = 'running';
+  else if (value.state === 'running') {
     // A read begun before the final atomic save can finish after activeRunId clears.
     value = JSON.parse(await readFile(runPath(id, 'run.json'), 'utf8'));
     if (value.state === 'running') {
@@ -83,14 +91,20 @@ export async function getRun(id) {
     const script = await readFile(runPath(id, 'generated.spec.ts'), 'utf8').catch(() => '');
     Object.assign(value, labelLegacyObservations(value, script));
   }
-  return applyReviews(value, await readReviews(runPath(id, 'manual-reviews.json')));
+  return applyReviews(annotateExploration(value), await readReviews(runPath(id, 'manual-reviews.json')));
 }
 
 export async function reviewRun(id, index, input) {
   const run = await getRun(id);
   if (run.state !== 'complete') throw new Error('仅可对已完成的测试报告进行人工判定。');
-  if (!Number.isInteger(index) || index < 0 || !run.results?.[index]) throw new Error('用例编号无效。');
-  await appendReview(runPath(id, 'manual-reviews.json'), index, input);
+  const path = runPath(run.id, 'manual-reviews.json');
+  if (input.findingIndex !== undefined) {
+    if (index !== undefined) throw new Error('每次只能复核一条记录。');
+    await reviewFinding(path, run, input);
+  } else {
+    if (!Number.isInteger(index) || index < 0 || !run.results?.[index]) throw new Error('用例编号无效。');
+    await appendReview(path, index, input);
+  }
   return getRun(id);
 }
 
@@ -100,8 +114,9 @@ export async function listRunRecords(project) {
     const run = await getRun(id).catch(() => null);
     if (!run) return null;
     const { title, state, createdAt, counts, baseURL, testMode, exploration } = run;
-    const summary = { id, title, state, createdAt, counts, baseURL, testMode: testMode ?? 'document',
+    const summary = { id, title, state, createdAt, counts, baseURL, watched: run.watched, testMode: testMode ?? 'document',
       explorationLevel: exploration?.level, evidenceLevel: exploration?.evidenceLevel };
+    if (exploration?.reviewRevision) summary.reviewRevision = exploration.reviewRevision;
     return project ? project(summary, run) : summary;
   }));
   return runs.filter(Boolean).sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
@@ -112,8 +127,8 @@ export async function history() {
 }
 
 export function compile(plan) {
-  return runtime + '\n\ndefineCases(' + JSON.stringify(plan.cases.map(({ title, blocked, steps }) =>
-    ({ title, blocked, steps })), null, 2) + ');\n';
+  return runtime + '\n\ndefineCases(' + JSON.stringify(plan.cases.map(({ module, title, blocked, steps }) =>
+    ({ module, title, blocked, steps })), null, 2) + ');\n';
 }
 
 function execute(configPath, environment) {
@@ -142,6 +157,12 @@ export async function startRun(plan, baseURL, baselines = {}, script, metadata =
   }
   const run = { id: randomUUID(), title: plan.title, baseURL: url.href, createdAt: new Date().toISOString(), state: 'running', evidenceVersion: 2, scriptSource: script ? script.name : '平台生成脚本', scriptFile: script ? 'reviewed-script.' + script.name.split('.').at(-1) : 'generated.spec.ts' };
   const visualCases = [];
+  const watched = Boolean(metadata.watchKey);
+  if (watched && (script || !plan.cases.some(item => !item.blocked && item.steps.some(step => step.action !== 'request')))) {
+    throw new Error('实时接管仅支持平台生成的页面操作用例。');
+  }
+  run.watched = watched;
+  if (!script) run.review = auditPlan(plan);
   run.testMode = metadata.testMode ?? 'document';
   if (metadata.conversation) run.conversation = metadata.conversation;
   if (!baselines || typeof baselines !== 'object' || Array.isArray(baselines)) throw new Error('截图参数无效。');
@@ -170,11 +191,11 @@ export async function startRun(plan, baseURL, baselines = {}, script, metadata =
     await writeFile(runPath(run.id, 'playwright.config.mjs'), 'export default ' + JSON.stringify({
       tsconfig: fileURLToPath(new URL('./tsconfig.json', import.meta.url)),
       testDir: '.', testMatch: 'generated.spec.ts', workers: 1, timeout: 18000,
-      globalTimeout: Math.max(180000, plan.cases.length * 20000),
+      globalTimeout: Math.max(180000, plan.cases.length * 20000) + (watched ? pauseLimit : 0),
       expect: { timeout: 4500 },
       metadata: { visualCases },
       snapshotPathTemplate: runPath(run.id, 'baselines/{arg}{ext}'),
-      use: { baseURL: url.href, headless: true, actionTimeout: 6000, navigationTimeout: 10000, serviceWorkers: 'block' },
+      use: { baseURL: url.href, ...browserOptions(!watched), actionTimeout: 6000, navigationTimeout: 10000, serviceWorkers: 'block' },
       reporter: [[runPath(run.id, 'assertion-reporter.mjs')], ['json', { outputFile: runPath(run.id, 'playwright-results.json') }],
         ['html', { open: 'never', outputFolder: runPath(run.id, 'html') }]],
       outputDir: runPath(run.id, 'artifacts')
@@ -184,20 +205,34 @@ export async function startRun(plan, baseURL, baselines = {}, script, metadata =
     activeRunId = null;
     throw error;
   }
+  const watch = watchRun(run.id, metadata.watchKey);
   void (async () => {
     try {
-      const execution = await withLoginEnvironment(metadata.login, env =>
-        execute(runPath(run.id, 'playwright.config.mjs'), env));
+      const execution = await withLoginEnvironment(metadata.login, env => {
+        env.AUTOSTAGE_RUN_HOOK = new URL('../run-page.mjs', import.meta.url).href;
+        return withWorkerWatch(watch, env, () => execute(runPath(run.id, 'playwright.config.mjs'), env));
+      });
       const report = await readFile(runPath(run.id, 'playwright-results.json'), 'utf8')
         .then(JSON.parse).catch(() => null);
       if (!report) throw new Error('Playwright 未产生报告。\n' + execution.output);
       if (!(reportSpecs(report).length) || report.errors?.length) throw new Error('脚本未能完成执行。\n' + (report.errors ?? []).map(error => error.message).join('\n') + '\n' + execution.output);
       run.results = mapResults(report, plan, Boolean(script));
+      if (watch?.stopped) {
+        for (const item of run.results) {
+          if (item.status === 'blocked' && !item.reason) item.reason = '接管已结束，未执行该用例。';
+        }
+      }
       await mkdir(runPath(run.id, 'evidence'));
       const pngs = [];
       const specs = reportSpecs(report);
+      run.diagnostics = emptyDiagnostics();
       for (const [index, item] of run.results.entries()) {
         for (const attachment of specs[item.specIndex]?.tests?.[0]?.results?.at(-1)?.attachments ?? []) {
+          if (attachment.name === 'autostage-network' && attachment.body) {
+            const activity = JSON.parse(Buffer.from(attachment.body, 'base64').toString('utf8'));
+            for (const event of activity.events) event.caseNo = index + 1;
+            mergeDiagnostics(run.diagnostics, activity);
+          }
           if (attachment.contentType === 'image/png') pngs.push({ index, attachment });
         }
         delete item.specIndex;
@@ -230,6 +265,7 @@ export async function startRun(plan, baseURL, baselines = {}, script, metadata =
       run.state = 'error';
       run.error = error.message;
     } finally {
+      watch?.close();
       try { await save(run); } catch (error) { console.error('无法保存测试结果', error.code); }
       activeRunId = null;
     }

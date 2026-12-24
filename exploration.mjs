@@ -1,18 +1,26 @@
 import { z } from 'zod';
 import { chromium } from '@playwright/test';
+import { browserOptions } from './browser-options.mjs';
+import { observeNetwork } from './diagnostics.mjs';
 import { writeFile } from 'node:fs/promises';
 import AdmZip from 'adm-zip';
 import { addReportPage } from './report-html.mjs';
 import { requestExplorationDecision } from './exploration-decision.mjs';
 import { runPath, startExplorationRecord } from './runner/jobs.mjs';
 import { observePage, actOnPage, sameOriginURL } from './exploration-browser.mjs';
+import { watchRun } from './live.mjs';
+import { createPageWatch } from './run-page.mjs';
+import { auditConversation } from './audit.mjs';
+import { annotateExploration, pageModule } from './exploration-modules.mjs';
+import { explorationActivity } from './live-actions.mjs';
 import { connectExplorationTab } from './exploration-tab.mjs';
 import { assertBusinessPage, restoreLogin } from './login-runtime.mjs';
 import { sourceCatalog, readSource, searchSources } from './exploration-sources.mjs';
 import { applyChecklistDecision, ruleIdSchema, ruleUpdateSchema } from './exploration-checklist.mjs';
 import { controlActivity } from './shared/report-data.mjs';
-import { explorationLevels } from './shared/exploration-levels.mjs';
-import { blockedActionReason, followUpBeforeFinish, nextChecks, strategyInstruction } from './exploration-strategy.mjs';
+import { hasTestAction } from './shared/exploration-levels.mjs';
+import { BudgetReached, progressTracker, tokenMeter, updateBudget } from './exploration-budget.mjs';
+import { blockedActionReason, evidenceAdvice, nextChecks, strategyInstruction } from './exploration-strategy.mjs';
 
 const short = z.string().trim().min(1).max(1500);
 export const explorationDecision = z.object({
@@ -80,18 +88,35 @@ async function archive(run) {
 }
 
 export async function explore(run, save, signal, input, config, previous, dependencies = {}) {
-  const budget = {};
-  const launch = dependencies.launch ?? (() => chromium.launch({ headless: true }));
+  const budget = { meter: tokenMeter(input.tokenLimit, input.routingUsage) };
+  const watch = watchRun(run.id, input.watchKey);
+  const launch = dependencies.launch ?? (() => chromium.launch(browserOptions(!watch)));
   const level = input.explorationLevel ?? 'standard';
   const deep = level === 'deep';
-  const maxSteps = dependencies.maxSteps ?? explorationLevels[level].maxDecisions;
-  const instruction = explorationInstruction + '\n' + strategyInstruction(level);
-  const deadline = Date.now() + (dependencies.durationMs ?? 60 * 60 * 1000);
+  const targets = input.targetIds ?? [];
+  const scope = input.intent;
+  const durationMinutes = input.durationMinutes ?? 60;
+  const instruction = explorationInstruction + '\n' + strategyInstruction(level)
+    + '\n由你判断何时 finish。没有固定决策次数。目标有充分证据、没有可安全推进的工作或需要用户补充时立即结束，明确写出未覆盖范围。时间和 Token 是保护上限，不是工作量目标。replan 出现时请换一种有效方法或结束。'
+    + (scope === 'resume' ? '\n仅继续上轮未完成部分。结合 previous、清单和补充信息跳过已有充分证据的工作，恢复必要前置条件。' : '')
+    + (previous?.newGoal ? '\n用户发起了新目标。只探索当前指定的模块，历史消息仅用于参考业务口径和用户偏好，不沿用原模块的待测项。从 previous.firstRuleId 开始编号。' : '')
+    + (scope === 'target' ? '\n仅核对指定目标及其必要前置步骤，不扩展边界、联动或其他模块。' + (targets.length ? '只允许使用 ' + targets.join('、') + '，保持原测试条件。每个目标记一次，操作和记录都请标注 ruleId。' : '') : '')
+    + '\n以最后一条用户消息为本轮唯一目标。previous.requiresAction 中的复测项必须按原条件重新操作并标注 ruleId，核对操作后的结果。结合 review 中待核对的规则与本轮证据决定下一步，历史证据不能当成本轮通过。网络异常仅为线索，不得代替业务断言。避免重试可能产生写入的操作。'
+    + '\n摘要每项单独一行，用 R 编号开头。不要把不同模块的规则合并为一行。根据该规则证据页面的 module 和实际控件说明所在功能区。reason 用简短中文描述当前要做的具体操作和核对目的，禁止包含登录凭据。'
+    + '\n记录发现和写摘要时，面向没参与测试的业务人员。每条都要独立读懂，交代具体页面、行和字段，输入或点击了什么，实际看到了什么，为什么通过或存疑。未点击保存时，只说明编辑时的表现，不能推断保存结果。观察项举一个具体例子并说明还缺什么依据。'
+    + '\n不要写“同框、草稿、失焦、无无效反馈、持久化、复测复现”等缩写或术语。示例：“在订单页的数量栏输入字母 abc，按 Tab 键离开输入框后，仍显示 abc，没有提示应填写数字。没有点击保存。”'
+    + '\n快照中的 timeRows 是按页面表格文字统计的行数 rows、不同时间数 distinct、重复出现的时间数 repeated、首个例子 example 及该时间出现次数 occurrences。它只代表本次采集的文本。禁止按截断的控件数推算总行数；时间相同不能证明数据重复。';
+  let deadline = Date.now() + (dependencies.durationMs ?? durationMinutes * 60000);
   const ex = run.exploration;
   ex.level = level;
-  ex.maxDecisions = maxSteps;
+  ex.durationMinutes = durationMinutes;
+  ex.usage = budget.meter.usage;
+  ex.intent = scope;
   ex.checklist ??= [];
-  let browser, page, snapshot;
+  let browser, page, snapshot, network, monitor;
+  function show(label, activity) {
+    watch?.update({ type: 'activity', label, activity });
+  }
   const browserCall = (phase, operation) => waitForBrowser(operation,
     Math.min(dependencies.browserTimeoutMs ?? 30000, deadline - Date.now()), phase, signal);
   let closing;
@@ -104,9 +129,11 @@ export async function explore(run, save, signal, input, config, previous, depend
   }
   signal.addEventListener('abort', closeBrowser, { once: true });
   async function capture(step) {
-    if (input.login) await browserCall('检查独立登录状态', () => assertBusinessPage(page));
+    if (monitor && await monitor.sensitive()) deadline += await monitor.checkpoint('请在独立窗口完成验证');
+    if (input.login || monitor) await browserCall('检查独立登录状态', () => assertBusinessPage(page));
     snapshot = await browserCall(`第 ${step.id} 步读取页面观察`, () => observePage(page, input.url));
     step.snapshot = snapshot;
+    step.module = pageModule(snapshot);
     const screenshot = 'case-1-' + step.id + '.png';
     try {
       await browserCall(`第 ${step.id} 步截图`, () => page.screenshot({
@@ -133,9 +160,11 @@ export async function explore(run, save, signal, input, config, previous, depend
       page = await context.newPage();
     }
     signal.throwIfAborted();
+    network = observeNetwork(page);
+    run.diagnostics = network.data;
     await routeScope.route('**/*', route => {
       if (route.request().isNavigationRequest()) {
-        try { sameOriginURL(route.request().url(), input.url); } catch { return route.abort(); }
+        try { sameOriginURL(route.request().url(), input.url); } catch { network.block(route.request()); return route.abort(); }
       }
       return route.continue();
     });
@@ -148,68 +177,113 @@ export async function explore(run, save, signal, input, config, previous, depend
     });
     if (!input.tabRequest) await page.goto(input.url, { waitUntil: 'domcontentloaded', timeout: 20000 });
     await page.waitForTimeout(1200);
+    if (watch) {
+      monitor = createPageWatch(page, input.url, event => watch.update(event), signal);
+      deadline += await monitor.checkpoint('首次观察前 · 请确认测试页面', {
+        action: '读取当前页面和可操作控件', reason: '如需登录，请先在独立窗口完成验证并进入目标功能页。'
+      });
+    }
     const initial = { id: 1, tool: 'observe', reason: input.tabRequest ? '从已打开的 Chrome 标签页开始探索' : '打开测试页面，识别功能和可操作控件', at: new Date().toISOString() };
+    show('首次观察', { action: '读取页面内容并采集截图', reason: initial.reason });
     ex.steps.push(initial); await capture(initial); await save();
     if (snapshot.frames) ex.uncovered.push('页面含嵌入框架，当前只探索主页面。');
-    let failures = 0, consecutiveSkips = 0;
-    for (let turn = 0; turn < maxSteps; turn++) {
+    const track = progressTracker(snapshot);
+    let failures = 0, idle = 0;
+    for (let turn = 0; ; turn++) {
       signal.throwIfAborted();
-      if (Date.now() >= deadline) { ex.termination = 'budget'; break; }
-      ex.message = `正在进行第 ${turn + 1} / ${maxSteps} 次决策…`;
+      updateBudget(ex, deadline - Date.now());
+      const progressLabel = '决策 ' + (turn + 1);
+      if (monitor && turn > 0) {
+        const waited = await monitor.checkpoint('下一次' + progressLabel, {
+          module: pageModule(snapshot), action: '重新观察页面并确定下一步操作'
+        });
+        if (waited) {
+          deadline += waited;
+          const observed = { id: ex.steps.length + 1, tool: 'observe', manual: true, reason: '人工接管后重新读取页面', at: new Date().toISOString() };
+          network.step(observed.id);
+          ex.steps.push(observed);
+          show(progressLabel, { action: observed.reason });
+          await capture(observed);
+          track(observed);
+          idle = 0;
+        }
+      }
+      updateBudget(ex, deadline - Date.now());
+      const replan = idle >= 5 ? '连续 ' + idle + ' 次决策未获得新证据或页面变化，正在重新规划。请调整方法，无法推进时说明原因并结束。' : undefined;
+      const latestObservation = ex.steps.findLast(step => step.snapshot);
+      const deciding = { module: pageModule(snapshot), action: '等待 AI 确定下一步操作',
+        reason: '正在分析第 ' + latestObservation.id + ' 步的页面观察和测试清单，当前没有操作页面。' };
+      if (replan) deciding.action = '重新规划测试步骤';
+      deciding.reason = [replan || deciding.reason, ex.budgetWarning].filter(Boolean).join(' ');
+      show(progressLabel, deciding);
+      ex.message = progressLabel + ' · ' + deciding.module + ' · ' + deciding.action;
       await save();
       const history = ex.steps.slice(-10).map(({ snapshot, ...step }) => step);
-      const latestObservation = ex.steps.findLast(step => step.snapshot);
       const { repeats, blocked } = controlActivity(ex.steps);
+      const progress = nextChecks(run);
+      run.review = auditConversation(run, progress.pendingRetests);
       const answer = explorationDecision.parse(await requestExplorationDecision({
         sources: [{ name: '附件目录（按需读取）', kind: 'requirements', content: JSON.stringify(sourceCatalog(input.sources)) }],
         manual: JSON.stringify({ runId: run.id, messages: input.messages, previous, history, checklist: ex.checklist,
+          review: run.review.issues.slice(0, 6), networkIssues: network.data.events.filter(row => row.kind)
+            .slice(-4).map(({ step, kind, status }) => ({ step, kind, status })),
           unavailableAttachments: input.missing?.length ? input.missing : undefined,
-          level, progress: deep ? nextChecks(run) : undefined, blockedActions: deep ? blocked : undefined,
+          level, progress: deep ? progress : undefined, blockedActions: deep || blocked.length ? blocked : undefined,
+          evidenceAdvice: deep && !replan && !ex.budgetWarning ? evidenceAdvice(run, progress) : undefined,
           observationStep: latestObservation.id, repeatedControlSteps: repeats, findings: ex.findings, browserErrors: ex.browserErrors,
-          remainingTurns: maxSteps - turn, remainingSeconds: Math.floor((deadline - Date.now()) / 1000) }),
+          scope, targets, replan, budgetWarning: ex.budgetWarning, usage: ex.usage,
+          remainingSeconds: Math.floor((deadline - Date.now()) / 1000) }),
         config, snapshot: latestObservation.snapshot, instruction, schema: explorationDecision
       }, { ask: dependencies.ask, signal, deadline, budget, onRetry: async event => {
         (ex.decisionRetries ??= []).push({ ...event, afterStep: ex.steps.length, at: new Date().toISOString() });
+        show(progressLabel, { ...deciding, action: 'AI 回复过长，正在重试本次决策', reason: '已执行的操作不会重复。' });
         ex.message = `AI 回复过长，正在提高输出额度并重试当前决策（${event.attempt}/2）；已完成的操作不会重放。`;
         await save();
       } }));
       signal.throwIfAborted();
+      if (!['record', 'finish'].includes(answer.tool)) updateBudget(ex, deadline - Date.now());
       const step = { id: ex.steps.length + 1, tool: answer.tool, reason: answer.reason, target: answer.target,
         value: answer.value, ruleId: answer.ruleId, at: new Date().toISOString() };
-      ex.message = answer.reason;
+      const activity = explorationActivity(answer, snapshot, ex.steps, step.id);
+      step.actionText = activity.action;
+      step.module = activity.module;
+      show(progressLabel, activity);
+      ex.message = [activity.module, activity.action, activity.reason].filter(Boolean).join(' · ');
       ex.steps.push(step);
-      let browserActionStarted = false;
+      network.step(step.id);
+      let browserActionStarted = false, finding;
       try {
+        if (targets.length) {
+          const outside = id => !targets.includes(id);
+          if ((answer.ruleId && outside(answer.ruleId)) || answer.ruleUpdates?.some(rule => outside(rule.id))
+            || (['record', 'click', 'press', 'select', 'fill', 'navigate'].includes(answer.tool) && !answer.ruleId)) {
+            throw new Error('本轮仅允许复测 ' + targets.join('、') + '，请使用对应的 ruleId。');
+          }
+          if (answer.tool === 'record' && answer.finding.kind !== 'observation' && input.requiresAction?.includes(answer.ruleId)
+            && !hasTestAction(ex.steps, [answer.ruleId], 0, Math.max(...answer.finding.evidence))) {
+            throw new Error('请先用 ' + answer.ruleId + ' 按原条件执行操作，引用操作后的本轮证据，或说明阻碍后结束。');
+          }
+        }
         const update = applyChecklistDecision(ex.checklist, answer, run.id, ex.steps, level);
         ex.checklist = update.checklist;
-        const skipReason = deep && blockedActionReason(blocked, answer, snapshot);
+        const skipReason = blockedActionReason(blocked, answer, snapshot);
         if (skipReason) {
           step.skipped = true;
           step.result = skipReason;
-          if (++consecutiveSkips >= 3) {
-            ex.termination = 'blocked';
-            ex.uncovered.push('连续三次决策重复了无变化的操作，已停止本轮。' + skipReason);
-            break;
-          }
-          await save();
-          continue;
-        }
-        consecutiveSkips = 0;
-        if (answer.tool === 'finish') {
-          const followUp = followUpBeforeFinish(run, answer, maxSteps - turn - 1);
-          if (followUp) {
-            step.followUp = true;
-            step.result = followUp;
-            await save();
-            continue;
-          }
+        } else if (answer.tool === 'finish') {
           ex.summary = answer.summary; ex.uncovered.push(...(answer.uncovered ?? [])); ex.questions = answer.questions ?? [];
           ex.termination = ex.questions.length ? 'questions' : 'finished'; await save(); break;
         } else if (answer.tool === 'read_file') step.result = readSource(input.sources, answer.file, answer.offset ?? 0);
         else if (answer.tool === 'search_files') step.result = searchSources(input.sources, answer.value, answer.file);
         else if (answer.tool === 'record') {
-          ex.findings.push({ ...update.finding, recordedAt: step.id });
+          finding = { ...update.finding, recordedAt: step.id };
+          ex.findings.push(finding);
+          annotateExploration(run);
           step.result = '已记录：' + update.finding.title;
+          if (targets.length && targets.every(id => ex.findings.some(item => item.ruleId === id))) {
+            ex.termination = 'finished';
+            break;
+          }
         } else {
           await save();
           browserActionStarted = true;
@@ -223,6 +297,8 @@ export async function explore(run, save, signal, input, config, previous, depend
             await actOnPage(page, answer, snapshot, input.url, actionSignal);
           });
           ex.message = `第 ${step.id} 步操作已返回，正在读取页面和截图…`;
+          show(progressLabel + ' · 读取结果', { ...activity, action: '采集操作后的页面和截图',
+            reason: '刚刚执行了' + activity.action + '。' + activity.reason });
           await save();
           await capture(step);
         }
@@ -238,22 +314,44 @@ export async function explore(run, save, signal, input, config, previous, depend
         }
         failures++;
         if (failures >= 3) { ex.termination = 'blocked'; ex.uncovered.push('连续三次操作未成功：' + step.error); await save(); break; }
+      } finally {
+        const outcome = step.error ? '未完成' : step.skipped ? '已跳过'
+          : answer.tool === 'record' ? '已记录' : step.snapshot ? '已读取结果' : '已执行';
+        watch?.update({ type: 'completed', activity, outcome });
+      }
+      idle = track(step, finding);
+      if (idle === 5) (ex.replans ??= []).push(step.id);
+      if (idle >= 10) {
+        ex.termination = 'blocked';
+        ex.uncovered.push('连续 5 次没有新进展，调整方法后又有 5 次未取得新证据，已结束本轮。');
+        break;
       }
       await save();
     }
-    if (!ex.termination) ex.termination = 'budget';
-    if (ex.termination === 'budget') ex.uncovered.push('已到本轮探索步数或时间上限；尚未覆盖的功能不作通过判断，可继续补测。');
     run.state = 'complete';
   } catch (error) {
-    run.state = signal.aborted ? 'complete' : 'error';
-    ex.termination = signal.aborted ? 'stopped' : 'error';
-    if (!signal.aborted) run.error = error.message;
-    ex.uncovered.push(signal.aborted ? '用户停止了本轮探索，后续范围未测试。' : '探索中断：' + run.error);
+    const limit = error instanceof BudgetReached || Date.now() >= deadline;
+    run.state = signal.aborted || limit ? 'complete' : 'error';
+    ex.termination = signal.aborted ? 'stopped' : limit ? 'budget' : 'error';
+    if (run.state === 'error') run.error = error.message;
+    ex.uncovered.push(signal.aborted ? '用户停止了本轮探索，后续范围未测试。'
+      : limit ? (error instanceof BudgetReached ? error.message : '已到本轮时间上限') + '，已保留现有证据，可继续补测。'
+      : '探索中断：' + run.error);
   } finally {
     signal.removeEventListener('abort', closeBrowser);
+    await monitor?.close();
+    watch?.close();
+    network?.close();
     await closeBrowser();
     const progress = nextChecks(run);
+    run.review = auditConversation(run, progress.pendingRetests);
     ex.evidenceLevel = progress.evidenceLevel;
+    const unverified = targets.filter(id => !ex.findings.some(item => item.ruleId === id));
+    if (unverified.length) {
+      const note = unverified.join('、') + ' 未取得本轮复测结果，历史结论仍归属原报告。';
+      ex.uncovered.push(note);
+      if (!ex.findings.length) ex.summary = note;
+    }
     if (deep) {
       if (!progress.comparisons.length) ex.uncovered.push('本轮未形成有独立依据和两组现场证据的对照。');
       if (progress.pendingRetests.length) {
@@ -267,7 +365,16 @@ export async function explore(run, save, signal, input, config, previous, depend
     }
     ex.uncovered = [...new Set(ex.uncovered)];
     ex.message = '本轮探索已结束';
+    if (!ex.summary && ex.findings.length) {
+      const lines = [scope === 'target' ? '以下为指定目标的本轮记录。' : '本轮已取得以下记录，未核对部分请查看未覆盖项。'];
+      for (const [kind, title] of [['suspected', '疑似缺陷'], ['passed', '通过项'], ['observation', '观察项']]) {
+        const items = ex.findings.filter(item => item.kind === kind);
+        if (items.length) lines.push(title + '：', ...items.map(item => (item.ruleId || '') + ' ' + item.title + '。' + item.actual));
+      }
+      ex.summary = lines.join('\n');
+    }
     ex.summary ||= `已记录 ${ex.steps.filter(step => step.snapshot).length} 次页面观察、${ex.findings.filter(item => item.kind === 'suspected').length} 个疑似问题。仅代表本轮已执行范围，请查看未覆盖项。`;
+    annotateExploration(run);
     const finalState = run.state;
     run.state = 'running';
     ex.message = '正在保存探索报告…';
@@ -275,7 +382,7 @@ export async function explore(run, save, signal, input, config, previous, depend
     run.state = finalState;
     try { await archive(run); } catch (error) { ex.uncovered.push('报告打包失败：' + error.message); }
     ex.message = '本轮探索已结束';
-    await save();
+    // startExplorationRecord owns the final save and releases the execution lock.
   }
 }
 
@@ -283,10 +390,11 @@ export function startExploration(input, config, previous, login) {
   const { checklist = [], ...priorReport } = previous ?? {};
   const level = input.explorationLevel ?? 'standard';
   return startExplorationRecord({ title: '探索测试 · ' + input.messages.at(-1).content.slice(0, 60), baseURL: input.url,
+    watched: Boolean(input.watchKey),
     conversation: { id: input.conversationId, targetURL: input.url, scope: input.messages.at(-1).content,
       reply: input.reply, attachments: input.attachments, previousRunId: input.previousRunId },
     exploration: { message: input.tabRequest ? '正在连接已打开的标签页，请在本机 Chrome 中允许连接…' : '正在打开目标页面…',
-      level, maxDecisions: explorationLevels[level].maxDecisions,
+      level, intent: input.intent, durationMinutes: input.durationMinutes, targetIds: input.targetIds,
       checklist, steps: [], findings: [], summary: '', questions: [], uncovered: [], browserErrors: [] }
   }, (run, save, signal) => explore(run, save, signal, { ...input, login }, config, previous && priorReport));
 }

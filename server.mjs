@@ -13,11 +13,21 @@ import { reviewedArchive } from './runner/manual-review.mjs';
 import { conversationInput, testConversation } from './conversation.mjs';
 import { changeConversation, deleteRun, getConversation, workspace } from './conversation-store.mjs';
 import { localHosts, requestOrigin } from './network-access.mjs';
+import { controlRun } from './live.mjs';
+import { auditPlan, auditDraft, regressionDraft } from './audit.mjs';
+import { reviewRequirements, reviewSections, supplementDraft } from './draft-review.mjs';
 import { openLogin, confirmLogin, discardLogin, loginStatus, loginFor } from './browser-login.mjs';
 
 const port = Number(process.env.AUTOSTAGE_PORT ?? 4173);
 const bindHost = process.env.AUTOSTAGE_HOST ?? '0.0.0.0';
 const drafts = new Map();
+function saveDraft(draft, demo = false) {
+  for (const [id, value] of drafts) if (value.expires < Date.now()) drafts.delete(id);
+  if (drafts.size >= 40) drafts.delete(drafts.keys().next().value);
+  const id = randomUUID(), cases = flattenDraft(draft);
+  drafts.set(id, { expires: Date.now() + 2 * 60 * 60 * 1000, demo, draft, cases });
+  return { id, title: draft.root_title, total: cases.length, review: auditDraft(cases) };
+}
 const demoPage = '<!doctype html><meta charset="utf-8"><title>AutoStage 演示表单</title>'
   + '<meta name="viewport" content="width=device-width,initial-scale=1">'
   + `<style>
@@ -65,11 +75,16 @@ async function handle(request, response) {
   const path = url.pathname;
   const method = request.method;
   const loginKey = request.headers['x-autostage-login'];
+  const watchKey = request.headers['x-autostage-watch'];
+  const watchRoute = /^\/api\/runs\/([a-f\d-]{36})\/watch$/.exec(path);
+  if ((watchKey !== undefined || watchRoute) && !/^[a-f\d-]{36}$/i.test(watchKey ?? '')) {
+    return json(response, 403, { error: '请从发起测试的工作台查看执行画面。' });
+  }
   const loginRoute = /^\/api\/test-login\/(open|confirm|status|clear)$/.exec(path);
-  if (loginRoute || loginKey !== undefined) {
+  if (loginRoute || loginKey !== undefined || watchKey || watchRoute) {
     const address = (request.socket.remoteAddress || '').replace(/^::ffff:/, '');
     if (!localHosts('').has(address) || request.headers['x-autostage-local-client'] === '0')
-      return json(response, 403, { error: '独立登录仅允许在运行后端的电脑上使用。' });
+      return json(response, 403, { error: '独立登录和实时接管仅允许在运行后端的电脑上使用。' });
   }
   const conversationMatch = /^\/api\/conversations\/([a-f\d-]{36})$/.exec(path);
   const client = request.headers['x-autostage-attachments'];
@@ -78,6 +93,11 @@ async function handle(request, response) {
       return json(response, 403, { error: '来源无效。' });
     }
     const payload = await readJson(request);
+    if (watchRoute) {
+      if (!['status', 'pause', 'resume', 'step', 'stop'].includes(payload.action)) throw new Error('无效的执行控制操作。');
+      const state = controlRun(watchRoute[1], watchKey, payload.action);
+      return state ? json(response, 200, state) : json(response, 403, { error: '实时查看已结束或当前工作台没有接管权限。' });
+    }
     if (loginRoute) {
       switch (loginRoute[1]) {
         case 'open': return json(response, 201, await openLogin(payload.url));
@@ -89,9 +109,10 @@ async function handle(request, response) {
     if (conversationMatch) return json(response, 200, await changeConversation(conversationMatch[1], payload));
     if (path === '/api/conversation') {
       const input = conversationInput(payload);
-      const login = loginFor(loginKey, input.url);
-      if (input.tabRequest) {
-        if (login) throw new Error('独立登录和 Chrome 标签页不能同时使用。');
+      if (input.intent !== 'chat' && watchKey && input.tabRequest) throw new Error('实时接管仅适用于独立测试窗口。');
+      input.watchKey = watchKey;
+      const login = () => loginFor(loginKey, input.url);
+      if (input.tabRequest && input.intent !== 'chat') {
         const address = (request.socket.remoteAddress || '').replace(/^::ffff:/, '');
         if (!localHosts('').has(address) || request.headers['x-autostage-local-client'] === '0') {
           return json(response, 403, { error: '复用 Chrome 标签页需要在运行 AutoStage 后端的电脑上发起测试。' });
@@ -122,6 +143,16 @@ async function handle(request, response) {
       if (typeof payload.url !== 'string' || payload.url.length > 2000) throw new Error('请填写测试网址。');
       return json(response, 200, await capturePage(payload.url, loginFor(loginKey, payload.url)));
     }
+    if (path === '/api/draft-review' || path === '/api/draft-supplement') {
+      const draft = drafts.get(payload.draftId);
+      if (!draft || draft.expires < Date.now() || draft.demo) throw new Error('请先用原始需求生成中文用例。');
+      if (path === '/api/draft-supplement') {
+        return json(response, 201, saveDraft(supplementDraft(draft.draft, payload.suggestions)));
+      }
+      const sources = importFiles(payload.files ?? []);
+      if (sources.length !== 1 || sources[0].kind !== 'requirements') throw new Error('查漏需要一份原始需求。');
+      return json(response, 202, startGeneration(() => reviewRequirements(sources[0], draft.cases, payload.section, payload.ai)));
+    }
     if (path === '/api/generate') {
       const draft = drafts.get(payload.draftId);
       if (!draft || draft.expires < Date.now()) throw new Error('请先上传需求并生成中文用例，或重新生成已过期的用例。');
@@ -138,9 +169,14 @@ async function handle(request, response) {
       const work = async progress => {
         const plan = await generatePlan(sources, manual, payload.ai, pageContext, draft.demo, progress);
         progress?.('正在校验计划并整理可执行脚本…', { stage: 'finalize', percent: 95 });
-        return { plan, code: compile(plan), sources: sources.map(({ name, kind }) => ({ name, kind })) };
+        return { plan, review: auditPlan(plan), code: compile(plan), sources: sources.map(({ name, kind }) => ({ name, kind })) };
       };
       return payload.background ? json(response, 202, startGeneration(work)) : json(response, 200, await work());
+    }
+    const regression = /^\/api\/runs\/([a-f\d-]{36})\/regression$/.exec(path);
+    if (regression) {
+      const run = await getRun(regression[1]);
+      return json(response, 201, { ...saveDraft(regressionDraft(run, payload.ruleId)), baseURL: run.baseURL });
     }
     if (path === '/api/drafts') {
       const sources = importFiles(payload.files ?? []);
@@ -152,25 +188,21 @@ async function handle(request, response) {
         progress?.('已读取需求文件，正在划分需求范围…', { stage: 'read', percent: 5 });
         const draft = await generateDraft(sources, payload.ai, payload.demo === true, progress, pageContext);
         progress?.('正在校验、汇总并保存中文用例…', { stage: 'finalize', percent: 95 });
-        for (const [id, value] of drafts) if (value.expires < Date.now()) drafts.delete(id);
-        if (drafts.size >= 40) drafts.delete(drafts.keys().next().value);
-        const id = randomUUID();
-        drafts.set(id, { expires: Date.now() + 2 * 60 * 60 * 1000, demo: payload.demo === true, draft, cases: flattenDraft(draft) });
-        return { id, title: draft.root_title, total: drafts.get(id).cases.length };
+        return { ...saveDraft(draft, payload.demo === true), sections: payload.demo ? 0 : reviewSections(sources[0]) };
       };
       return payload.background ? json(response, 202, startGeneration(work)) : json(response, 200, await work());
     }
     if (path === '/api/runs') {
       return json(response, 202, await startRun(planSchema.parse(payload.plan), payload.baseURL, payload.baselines, payload.script,
-        { login: loginFor(loginKey, payload.baseURL) }));
+        { login: loginFor(loginKey, payload.baseURL), watchKey }));
     }
     return json(response, 404, { error: '接口不存在。' });
   }
   if (method !== 'GET') return json(response, 405, { error: '请求方法不受支持。' });
   if (path === '/api/status') return json(response, 200, {
     generationMode: 'automatic-batches-v3', scriptBatchSize: 12,
-    capabilities: { generateFromDraft: true, evidenceVersion: 2, concurrentPlanBatches: 3, conversationTest: true, conversationAttachments: true, conversationMultiAttachments: true, exploratoryConversation: true, explorationTab: true, explorationLevels: true, conversationHistory: true },
-    runtimeVersion: '2026-12-17.7', testLogin: true
+    capabilities: { generateFromDraft: true, evidenceVersion: 2, concurrentPlanBatches: 3, conversationTest: true, conversationAttachments: true, conversationMultiAttachments: true, exploratoryConversation: true, explorationTab: true, explorationLevels: true, conversationHistory: true, adaptiveConversation: true, contextualConversation: true },
+    runtimeVersion: '2026-12-23.4', testLogin: true, liveWatch: true, planReview: true
   });
   const draftMatch = /^\/api\/drafts\/([a-f\d-]+)\/(cases|download)$/.exec(path);
   if (draftMatch) {
@@ -231,12 +263,19 @@ async function handle(request, response) {
   return json(response, 404, { error: '页面不存在。' });
 }
 
-createServer((request, response) => {
+function serve(request, response) {
   response.setHeader('X-Content-Type-Options', 'nosniff');
   handle(request, response).catch(error => {
     if (response.headersSent) return response.end();
     if (error.code === 'ENOENT') return json(response, 404, { error: '运行资源不存在。' });
     const message = error.name === 'ZodError' ? '测试计划格式无效。' : error.message;
-    json(response, 400, { error: message });
+    json(response, 400, { error: message, diagnostics: error.diagnostics });
   });
-}).listen(port, bindHost, () => console.log('AutoStage [automatic-batches-v3] http://' + bindHost + ':' + port));
+}
+
+if (process.argv.includes('--desktop') && process.send) {
+  const { startDesktop } = await import('./desktop-server.mjs');
+  await startDesktop(serve);
+} else {
+  createServer(serve).listen(port, bindHost, () => console.log('AutoStage [automatic-batches-v3] http://' + bindHost + ':' + port));
+}

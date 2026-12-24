@@ -4,7 +4,7 @@ const comparisonInstruction = `在目标范围内选择高风险规则建立对�
 根据 progress 中待对照、待复测和待核对的规则调整优先级，只做当前目标内的验证。blockedActions 已连续两次未带来变化，改选可见选项、用键盘、改变输入条件或换一条规则。遇到限制时说明缺少什么证据。`;
 
 const instructions = {
-  standard: '优先核对主要流程和代表性边界，尽量在20次决策内完成有价值的探索。',
+  standard: '优先核对用户指定的流程和代表性边界，简单任务取得所需证据后立即结束。',
   deep: comparisonInstruction + `
 围绕关键规则先写可被验证的假设，结合前置条件与下游结果安排对照。发现异常先检查其他解释，优先从相同初始条件复测同一规则，再追查联动影响。复测使用原 ruleId，重新执行与疑点有关的操作，引用新的页面观察 record。保持原条件与依据，单独记录不同条件的变体。未发现差异时，在目标和依据允许的范围内尝试第二类对照，如边界值与功能联动。避免重复引用同一结果。无法安全复测时说明原因，给出未覆盖项或提问。`
 };
@@ -29,12 +29,10 @@ export function blockedActionReason(blocked, action, snapshot) {
   return `第 ${match.steps.join('、')} 步的相同操作未改变页面，已跳过本次重复操作。${alternative}。`;
 }
 
-// Give exploration one chance to collect missing evidence before finishing.
-export function followUpBeforeFinish(run, decision, remaining) {
+// Offer evidence gaps before a decision. An explicit finish is always final.
+export function evidenceAdvice(run, progress = nextChecks(run)) {
   const ex = run.exploration;
-  if (ex.level !== 'deep' || remaining < 3 || decision.questions?.length || decision.uncovered?.length
-    || ex.steps.some(step => step.followUp)) return '';
-  const progress = nextChecks(run);
+  if (ex.level !== 'deep') return '';
   const active = ex.checklist.filter(rule => !rule.blockedReason && rule.evidence?.runId === run.id);
   const suspect = active.find(rule => progress.pendingRetests.includes(rule.id));
   if (suspect) return `请优先复测 ${suspect.id}，使用原条件重新操作并记录新观察。若无法复测，请说明限制后结束。`;

@@ -16,6 +16,7 @@ async function screenshot(page: Page, info: TestInfo, name: string) {
 type Step = {
   action: string;
   description?: string;
+  expectation?: number;
   selector?: string;
   target?: any;
   path?: string;
@@ -51,19 +52,26 @@ async function assertBusiness(info: TestInfo, check: () => unknown) {
   }
 }
 
-async function execute(steps: Step[], baseURL: string, request: APIRequestContext, info: TestInfo, page?: Page) {
+async function execute(steps: Step[], baseURL: string, request: APIRequestContext, info: TestInfo, page?: Page, tracking?: any) {
   const origin = new URL(baseURL).origin;
   if (page) {
-    await page.context().route('**/*', route =>
-      new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    await page.context().route('**/*', route => {
+      if (new URL(route.request().url()).origin === origin) return route.continue();
+      tracking?.network.block(route.request());
+      return route.abort();
+    });
   }
   let beforeCaptured = false;
   for (const [index, step] of steps.entries()) {
-    if (page && step.action !== 'goto' && step.action !== 'request' && !beforeCaptured) {
-      if (page.url() === 'about:blank') {
-        const response = await page.goto(baseURL);
-        if ((response?.status() ?? 0) >= 400 || new URL(page.url()).origin !== origin) throw new Error('目标页面无法打开');
-      }
+    tracking?.network.step(index + 1);
+    const firstAction = page && step.action !== 'goto' && step.action !== 'request' && !beforeCaptured;
+    if (page && firstAction && page.url() === 'about:blank') {
+      const response = await page.goto(baseURL);
+      if ((response?.status() ?? 0) >= 400 || new URL(page.url()).origin !== origin) throw new Error('目标页面无法打开');
+    }
+    const watch = tracking?.watch;
+    const current = await tracking?.beforeStep(step, index + 1, steps.length);
+    if (page && firstAction) {
       await captureEvidence(page, info, '执行前', step.target ? undefined : step.selector);
       beforeCaptured = true;
     }
@@ -76,12 +84,19 @@ async function execute(steps: Step[], baseURL: string, request: APIRequestContex
           if (new URL(page!.url()).origin !== origin || (response?.status() ?? 0) >= 400) {
             throw new Error('页面无法打开，请核对测试地址和权限。');
           }
-          if (beforeCaptured) await screenshot(page!, info, '页面跳转后');
+          if (watch && index === steps.length - 1) await watch.checkpoint(current.label + ' · 核对页面',
+            { ...current.activity, action: '核对已打开的页面' });
+          if (beforeCaptured && (!watch || !await watch.sensitive())) await screenshot(page!, info, '页面跳转后');
           else if (index === steps.length - 1) await screenshot(page!, info, '执行前');
         } else {
+          const started = Date.now();
           const response = await (page ? page.context().request : request).fetch(target.href, {
             method: step.method, data: step.body, maxRedirects: 0, timeout: 8000
+          }).catch(error => {
+            tracking?.network.api(step.method, target.href, undefined, step.status, started, /timed?[\s_-]?out/i.test(error.message));
+            throw error;
           });
+          tracking?.network.api(step.method, target.href, response.status(), step.status, started);
           try {
             await record(info, index, '接口状态码', response.status(), { target: `${step.method} ${step.path} · 状态码`, expected: step.status,
               ...(step.status === undefined ? {} : { result: response.status() === step.status ? 'passed' : 'failed' }) });
@@ -159,6 +174,7 @@ async function execute(steps: Step[], baseURL: string, request: APIRequestContex
         }
       }
     });
+    await tracking?.completed(current);
   }
 }
 
@@ -169,7 +185,7 @@ async function assertResponseJson(response: { json(): Promise<unknown> }, info: 
   }
 }
 
-function defineCases(cases: Array<{title: string; blocked?: string; steps: Step[]}>) {
+function defineCases(cases: Array<{module?: string; title: string; blocked?: string; steps: Step[]}>) {
   for (const [index, item] of cases.entries()) {
     const title = '[' + (index + 1) + '] ' + item.title;
     if (item.blocked) {
@@ -177,6 +193,12 @@ function defineCases(cases: Array<{title: string; blocked?: string; steps: Step[
     } else {
       test(title, async ({ page, request, baseURL }, info) => {
         const apiOnly = item.steps.every(step => step.action === 'request');
+        const hook = process.env.AUTOSTAGE_RUN_HOOK;
+        const tracking = hook ? (await import(hook)).attachRunPage(page, info, index + 1, apiOnly, item.module) : undefined;
+        if (await tracking?.stopped()) {
+          await tracking.finish();
+          test.skip(true, '已结束本次接管，跳过未执行的用例。');
+        }
         if (apiOnly) {
           await page.setContent('<meta charset="utf-8"><h1>' + escapeHtml(item.title) +
             '</h1><h2>请求资料</h2><pre>' + escapeHtml(JSON.stringify(item.steps, null, 2)) + '</pre>');
@@ -184,20 +206,22 @@ function defineCases(cases: Array<{title: string; blocked?: string; steps: Step[
         }
         try {
           await execute(item.steps, baseURL!, process.env.AUTOSTAGE_LOGIN_TICKET ? page.context().request : request,
-            info, apiOnly ? undefined : page);
+            info, apiOnly ? undefined : page, tracking);
           if (!apiOnly && info.config.metadata.visualCases?.includes(index)) {
+            if (tracking?.watch && await tracking.watch.sensitive()) throw new Error('验证页面不进行截图比对。');
             await info.attach('期望截图', { path: info.snapshotPath('case-' + (index + 1) + '.png'), contentType: 'image/png' });
             await assertBusiness(info, () => expect(page).toHaveScreenshot('case-' + (index + 1) + '.png', {
               animations: 'disabled', mask: [page.locator('input[type=password]')]
             }));
           }
         } finally {
+          await tracking?.finish();
           if (apiOnly) {
             const observations = info.attachments.filter(item => item.name.startsWith('观察值')).map(item => item.body?.toString());
             await page.setContent('<meta charset="utf-8"><h1>' + escapeHtml(item.title) +
               '</h1><h2>响应观察</h2><pre>' + escapeHtml(observations.join('\n')) + '</pre>');
           }
-          await screenshot(page, info, apiOnly ? '响应资料' : '执行后');
+          if (!tracking?.watch || !await tracking.watch.sensitive()) await screenshot(page, info, apiOnly ? '响应资料' : '执行后');
         }
       });
     }

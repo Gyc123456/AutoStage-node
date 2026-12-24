@@ -18,7 +18,7 @@ export async function requestExplorationDecision(input, {
     try {
       return await ask(input.sources, input.manual, input.config, input.snapshot,
         input.instruction + (attempt ? conciseRetry : ''), input.schema, Infinity, () => {},
-        { timeoutMs: Math.min(aiRequestTimeoutMs, remaining), maxTokens: budget.maxTokens, signal });
+        { timeoutMs: Math.min(aiRequestTimeoutMs, remaining), maxTokens: budget.maxTokens, signal, meter: budget.meter });
     } catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof AIResponseError) || error.kind !== 'length') throw error;

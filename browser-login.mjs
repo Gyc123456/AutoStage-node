@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chromium } from '@playwright/test';
+import { browserOptions } from './browser-options.mjs';
 import { assertBusinessPage, restoreLogin } from './login-runtime.mjs';
 
 const sessions = new Map();
@@ -48,7 +49,7 @@ function expire(item, key, ms) {
 
 // A brand-new Chromium process, with no connection to an existing desktop profile.
 // Only the human interacts with this window. Never record screenshots or keystrokes here.
-export async function openLogin(address, launch = () => chromium.launch({ headless: false })) {
+export async function openLogin(address, launch = () => chromium.launch(browserOptions(false))) {
   const url = targetURL(address);
   if ([...sessions.values()].filter(item => !item.snapshot).length >= 3)
     throw new Error('已有多个独立登录窗口，请先完成或取消其中一个。');

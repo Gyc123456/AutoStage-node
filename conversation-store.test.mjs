@@ -8,8 +8,10 @@ import test, { after } from 'node:test';
 const folder = await mkdtemp(join(tmpdir(), 'autostage-threads-'));
 const prior = process.env.AUTOSTAGE_STORAGE;
 process.env.AUTOSTAGE_STORAGE = folder;
-const { workspace, getConversation, changeConversation, prepareTurn, contextMessages, deleteRun } = await import('./conversation-store.mjs');
-const { getRun, startExplorationRecord, isRunActive } = await import('./runner/jobs.mjs');
+const { workspace, getConversation, changeConversation, prepareTurn, contextMessages, deleteRun, saveDiscussion } = await import('./conversation-store.mjs');
+const { getRun, reviewRun, startExplorationRecord, isRunActive } = await import('./runner/jobs.mjs');
+const { explorationContext } = await import('./conversation-replies.mjs');
+const { applyChecklistDecision } = await import('./exploration-checklist.mjs');
 const { conversationInput } = await import('./conversation.mjs');
 if (prior === undefined) delete process.env.AUTOSTAGE_STORAGE;
 else process.env.AUTOSTAGE_STORAGE = prior;
@@ -34,6 +36,59 @@ async function save(conversation, state = 'complete', exploration = {}) {
 const request = (conversationId, previousRunId, content, files = []) => conversationInput({
   conversationId, previousRunId, messages: [{ role: 'user', content }], url, files,
   ai: { mode: 'live', key: 'must-not-persist' }
+});
+
+test('人工通过只影响所点记录，保留原始证据，只有清单当前记录影响续测，可撤销', async () => {
+  const thread = randomUUID();
+  const finding = (recordedAt, evidence, kind = 'suspected') => ({
+    ruleId: 'R1', title: '输入校验', actual: '未提示', kind, evidence: [evidence], recordedAt
+  });
+  const id = await save({ id: thread, scope: '核对报表' }, 'complete', {
+    level: 'deep', summary: '疑似缺陷：R1 未提示', evidenceLevel: 'standard',
+    findings: [finding(2, 1), finding(4, 3), finding(5, 3, 'observation')],
+    steps: [{ id: 1, snapshot: { title: '报表' } }, { id: 3, snapshot: { title: '报表' } }],
+    uncovered: ['清单中仍待复测的疑点 · R1', '未覆盖其他日期']
+  });
+  const file = join(folder, id, 'run.json');
+  const raw = JSON.parse(await readFile(file, 'utf8'));
+  raw.exploration.findings[2].ruleId = 'R2';
+  raw.exploration.checklist = [{ id: 'R1', status: 'suspected', recordedAt: 4, evidence: { runId: id, steps: [3] },
+    title: '输入校验', condition: '输入零', expected: '出现提示', basis: { type: 'requirement', reference: '手册' } }];
+  await writeFile(file, JSON.stringify(raw));
+  const review = (findingIndex, status = 'passed', revision = 0, reason = '此场景允许零') =>
+    reviewRun(id, undefined, { findingIndex, status, revision, reason });
+  await assert.rejects(review(2), /仅可复核/);
+  await assert.rejects(review(8), /仅可复核/);
+  await assert.rejects(review(0, 'failed'), /判定无效/);
+  await assert.rejects(review(0, 'restore'), /状态已变化/);
+  await assert.rejects(review(0, 'passed', 0, '长'.repeat(2001)), /判定无效/);
+  const attempts = await Promise.allSettled([review(0), review(0)]);
+  assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1);
+  const partial = (await getRun(id)).exploration;
+  assert.deepEqual(partial.findings.map(item => item.kind), ['passed', 'suspected', 'observation']);
+  assert.equal(partial.checklist[0].status, 'suspected');
+  assert.equal(partial.summarySections.find(s => s.kind === 'suspected').items[0].review.findingIndex, 1);
+  const accepted = (await review(1)).exploration;
+  assert.equal(accepted.checklist[0].manualReview.reason, '此场景允许零');
+  assert.deepEqual(accepted.uncovered, ['未覆盖其他日期']);
+  assert.equal(accepted.evidenceLevel, 'standard');
+  const message = (await getConversation(thread)).messages.at(-1);
+  assert.deepEqual(message.output.counts, { passed: 2, suspected: 0, observation: 1 });
+  assert.match(message.content, /人工通过/);
+  const resume = () => prepareTurn(request(thread, id, '继续测试')).then(explorationContext);
+  assert.deepEqual((await resume()).covered, ['R1']);
+  const retest = applyChecklistDecision(accepted.checklist,
+    { tool: 'record', ruleId: 'R1', finding: finding(2, 1) }, 'another', raw.exploration.steps);
+  assert.equal(retest.checklist[0].manualReview, undefined);
+  assert.equal(retest.checklist[0].status, 'suspected');
+  const restored = (await review(1, 'restore', 1, '')).exploration;
+  assert.equal(restored.findings[1].reviewHistory.length, 2);
+  assert.equal(restored.findings[1].manualReview, undefined);
+  assert.equal(restored.checklist[0].status, 'suspected');
+  assert.deepEqual((await resume()).pending, ['R1']);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), raw);
+  await deleteRun(id);
+  await assert.rejects(readFile(join(folder, id, 'manual-reviews.json')), { code: 'ENOENT' });
 });
 
 test('历史结果单独给出报告统计，保留原始回复和补测上下文', async () => {
@@ -154,6 +209,62 @@ test('删除中间轮和首轮后，新旧对话仍可继续补测，保留其�
     await deleteRun(last);
     assert.equal((await getConversation(id)).count, 0);
   }
+});
+
+test('旧工作区只剩归档或恢复标记时，不再生成未命名对话', async () => {
+  const dir = join(folder, 'conversations');
+  await mkdir(dir, { recursive: true });
+  const ids = [randomUUID(), randomUUID(), randomUUID()];
+  for (const [i, id] of ids.entries()) {
+    await writeFile(join(dir, id + '.json'), JSON.stringify({ archived: i !== 2, createdAt: new Date().toISOString() }));
+  }
+  const { conversations } = await workspace();
+  assert.ok(!conversations.some(row => ids.includes(row.id)));
+  for (const id of ids) await assert.rejects(getConversation(id), /找不到该对话/);
+});
+
+test('删除已归档对话的最后一轮才清理归档，其他归档、其他轮次和未发送的命名对话保留', async () => {
+  const draft = randomUUID();
+  await changeConversation(draft, { name: '待测模块' });
+  const modern = randomUUID();
+  const first = await save({ id: modern, scope: '第一轮' });
+  const second = await save({ id: modern, scope: '第二轮', previousRunId: first });
+  const legacy = await save({ scope: '旧版第一轮' });
+  const last = await save({ scope: '旧版第二轮', previousRunId: legacy });
+  await changeConversation(modern, { archived: true });
+  await changeConversation(legacy, { archived: true, name: '归档的旧版对话' });
+  await deleteRun(first);
+  await deleteRun(legacy);
+  for (const [id, remaining] of [[modern, second], [legacy, last]]) {
+    const thread = await getConversation(id);
+    assert.equal(thread.archived, true);
+    assert.equal(thread.count, 1);
+    assert.equal(thread.latestRunId, remaining);
+    await deleteRun(remaining);
+    await assert.rejects(getConversation(id), /找不到该对话/);
+    await assert.rejects(readFile(join(folder, 'conversations', id + '.json')), { code: 'ENOENT' });
+    assert.equal((await workspace()).conversations.some(item => item.id === id), false);
+  }
+  assert.equal((await getConversation(draft)).name, '待测模块');
+  assert.equal((await prepareTurn(request(modern, undefined, '新的测试'))).rounds.length, 0);
+});
+
+test('删除归档中的最后一轮时保留独立问答，仅移除已删除报告的引用', async () => {
+  const id = randomUUID();
+  const run = await save({ id, scope: '检查首页' });
+  await saveDiscussion(request(id, run, '解释一下 R1'), {
+    reply: '原报告有一条观察。', citations: [{ runId: run, ruleId: 'R1' }]
+  });
+  await changeConversation(id, { archived: true });
+  await deleteRun(run);
+  const thread = await getConversation(id);
+  assert.equal(thread.archived, true);
+  assert.equal(thread.count, 0);
+  assert.equal(thread.chatCount, 1);
+  assert.deepEqual(thread.messages.map(item => item.content), ['解释一下 R1', '原报告有一条观察。']);
+  assert.deepEqual(thread.messages.at(-1).citations, []);
+  await changeConversation(id, { archived: false });
+  assert.equal((await getConversation(id)).archived, false);
 });
 
 test('运行中的测试不可删除，结束后可以删除', async () => {

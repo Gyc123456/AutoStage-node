@@ -1,4 +1,5 @@
 import { hasAssertion } from '../plan.mjs';
+import { checkAssertions } from '../audit.mjs';
 import { stepDescription } from '../report-text.mjs';
 
 export function reportSpecs(report) {
@@ -39,11 +40,12 @@ export function mapResults(report, plan, custom = false) {
     const result = test?.results?.at(-1);
     const hasExpectStep = steps => (steps ?? []).some(step => step.category === 'expect' || hasExpectStep(step.steps));
     let status = 'blocked';
+    const mapping = custom ? undefined : checkAssertions(item);
     if (custom) {
       if (result?.status === 'passed') status = (hasExpectStep(result.steps) || test.annotations?.some(item => item.type === 'autostage-has-assertion')) ? 'passed' : 'pending';
       else if (['failed', 'timedOut'].includes(result?.status)) status = 'failed';
     } else if (!item.blocked && result?.status === 'passed') {
-      status = item.incompleteExpected || !hasAssertion(item) ? 'pending' : 'passed';
+      status = item.incompleteExpected || !hasAssertion(item) || mapping.notes.length ? 'pending' : 'passed';
     } else if (!item.blocked && test?.annotations?.some(annotation => annotation.type === 'autostage-assertion-failed')) status = 'failed';
     const observations = (result?.attachments ?? []).flatMap(attachment => {
       if (!attachment.name?.startsWith('观察值') || typeof attachment.body !== 'string') return [];
@@ -55,7 +57,9 @@ export function mapResults(report, plan, custom = false) {
       evidenceNotes: (result?.attachments ?? []).filter(attachment => attachment.name?.startsWith('截图说明') && typeof attachment.body === 'string')
         .map(attachment => attachment.name + '：' + Buffer.from(attachment.body, 'base64').toString('utf8').slice(0, 400)),
       status, specIndex, duration: result?.duration ?? 0, observations,
-      reason: (!custom && item.blocked) || result?.error?.message?.replace(/\x1b\[[0-9;]*m/g, '').slice(0, 2200) || undefined
+      assertionLinks: mapping?.links,
+      reason: (!custom && item.blocked) || result?.error?.message?.replace(/\x1b\[[0-9;]*m/g, '').slice(0, 2200)
+        || (status === 'pending' && mapping?.notes.join('\n')) || undefined
     };
   });
 }
